@@ -1,0 +1,172 @@
+name: Run ShortFlow Flask Studio v13.2 (GDrive)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shortflow-v13-live
+  cancel-in-progress: true
+
+jobs:
+  shortflow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install FFmpeg and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-liberation fonts-noto-core
+          sudo fc-cache -f
+
+      - name: Extract app files from uploaded notebook
+        run: |
+          python - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          notebook_path = Path("ShortFlow_Flask_Studio_v13.2_GDrive.ipynb")
+          if not notebook_path.is_file():
+              raise SystemExit(
+                  "Notebook missing. Put ShortFlow_Flask_Studio_v13.2_GDrive.ipynb "
+                  "in the repository root (same level as the .github folder)."
+              )
+
+          notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
+          source = "\n".join(
+              "".join(cell.get("source", []))
+              for cell in notebook.get("cells", [])
+              if cell.get("cell_type") == "code"
+          )
+
+          def get_block(variable):
+              start = re.escape(variable + " = r'''")
+              pattern = start + r"(.*?)" + re.escape("'''")
+              match = re.search(pattern, source, flags=re.DOTALL)
+              if not match:
+                  raise SystemExit("Could not extract " + variable + " from notebook.")
+              return match.group(1).strip() + "\n"
+
+          css = get_block("CSS_DATA")
+          html = get_block("HTML_DATA")
+          app_code = get_block("PY_DATA")
+
+          # Remove the Colab-only import. The app uses gdown links for Drive files.
+          app_code = app_code.replace(
+              "from google.colab.output import eval_js",
+              "# Colab-only import removed for GitHub Actions"
+          )
+
+          # Replace the Colab proxy startup with a normal Flask server.
+          marker = "def start_server():"
+          if marker not in app_code:
+              raise SystemExit("Could not find the notebook's Flask startup section.")
+          app_code = app_code.split(marker, 1)[0].rstrip() + (
+              '\n\nif __name__ == "__main__":\n'
+              '    app.run(host="0.0.0.0", port=5000, threaded=True)\n'
+          )
+
+          Path("2.css").write_text(css, encoding="utf-8")
+          Path("3.html").write_text(html, encoding="utf-8")
+          Path("1.py").write_text(app_code, encoding="utf-8")
+          print("Created 1.py, 2.css and 3.html from the notebook.")
+          PY
+
+      - name: Install Python packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install flask google-genai gdown edge-tts
+
+      - name: Install Cloudflare Tunnel
+        run: |
+          curl -L --fail --silent --show-error \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -o cloudflared
+          chmod +x cloudflared
+          sudo install cloudflared /usr/local/bin/cloudflared
+          cloudflared --version
+
+      - name: Start Flask app
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          mkdir -p runtime-logs
+          nohup python -u 1.py > runtime-logs/flask.log 2>&1 &
+          echo $! > runtime-logs/flask.pid
+
+          for attempt in $(seq 1 60); do
+            if curl --silent --fail http://127.0.0.1:5000/ >/dev/null; then
+              echo "Flask app is responding on port 5000."
+              break
+            fi
+            if ! kill -0 "$(cat runtime-logs/flask.pid)" 2>/dev/null; then
+              echo "Flask failed to start. Log:"
+              cat runtime-logs/flask.log
+              exit 1
+            fi
+            sleep 2
+          done
+
+          if ! curl --silent --fail http://127.0.0.1:5000/ >/dev/null; then
+            echo "Flask did not become ready. Log:"
+            cat runtime-logs/flask.log
+            exit 1
+          fi
+
+      - name: Start public Cloudflare URL
+        run: |
+          nohup cloudflared tunnel --url http://127.0.0.1:5000 --no-autoupdate \
+            > runtime-logs/cloudflared.log 2>&1 &
+          echo $! > runtime-logs/cloudflared.pid
+
+          for attempt in $(seq 1 90); do
+            SITE_URL="$(grep -Eo 'https://[-a-zA-Z0-9.]+\.trycloudflare\.com' \
+              runtime-logs/cloudflared.log | head -n 1 || true)"
+            if [ -n "$SITE_URL" ]; then
+              echo "=================================================="
+              echo "SHORTFLOW FLASK STUDIO v13.2 IS LIVE:"
+              echo "$SITE_URL"
+              echo "=================================================="
+              echo "Keep this workflow running. The URL is temporary."
+              break
+            fi
+            if ! kill -0 "$(cat runtime-logs/cloudflared.pid)" 2>/dev/null; then
+              echo "Cloudflare Tunnel failed. Log:"
+              cat runtime-logs/cloudflared.log
+              exit 1
+            fi
+            sleep 2
+          done
+
+          SITE_URL="$(grep -Eo 'https://[-a-zA-Z0-9.]+\.trycloudflare\.com' \
+            runtime-logs/cloudflared.log | head -n 1 || true)"
+          if [ -z "$SITE_URL" ]; then
+            echo "No public URL was created. Cloudflare log:"
+            cat runtime-logs/cloudflared.log
+            exit 1
+          fi
+
+      - name: Keep the website running
+        run: |
+          echo "Website remains available only while this Actions job is running."
+          while kill -0 "$(cat runtime-logs/flask.pid)" 2>/dev/null && \
+                kill -0 "$(cat runtime-logs/cloudflared.pid)" 2>/dev/null; do
+            sleep 30
+          done
+          echo "Flask app or tunnel stopped. Recent logs:"
+          tail -n 200 runtime-logs/flask.log || true
+          tail -n 200 runtime-logs/cloudflared.log || true
+          exit 1
