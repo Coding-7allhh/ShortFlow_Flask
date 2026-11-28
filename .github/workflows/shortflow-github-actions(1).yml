@@ -1,0 +1,167 @@
+name: Run ShortFlow Flask Studio
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shortflow-live
+  cancel-in-progress: true
+
+jobs:
+  run-shortflow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-liberation fonts-noto-core
+          sudo fc-cache -f -v
+
+      - name: Extract Flask app from notebook
+        run: |
+          python - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          notebook_path = Path("ShortFlow_Flask_Studio_v13_EdgeTTS-v3.ipynb")
+          if not notebook_path.exists():
+              raise SystemExit(
+                  "Notebook not found. Upload ShortFlow_Flask_Studio_v13_EdgeTTS-v3.ipynb "
+                  "to the root of your GitHub repository."
+              )
+
+          notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
+          code = "\n".join(
+              "".join(cell.get("source", []))
+              for cell in notebook.get("cells", [])
+              if cell.get("cell_type") == "code"
+          )
+
+          def extract(name):
+              match = re.search(
+                  rf"{name}\s*=\s*r'''(.*?)'''",
+                  code,
+                  flags=re.DOTALL
+              )
+              if not match:
+                  raise SystemExit(f"Could not find {name} in the notebook.")
+              return match.group(1).strip() + "\n"
+
+          css = extract("CSS_DATA")
+          html = extract("HTML_DATA")
+          app_code = extract("PY_DATA")
+
+          app_code = app_code.replace(
+              "from google.colab.output import eval_js",
+              "# Colab-only eval_js import removed for GitHub Actions"
+          )
+
+          app_code = re.sub(
+              r"def start_server\(\):.*\Z",
+              'if __name__ == "__main__":\n'
+              '    app.run(host="0.0.0.0", port=5000, threaded=True)\n',
+              app_code,
+              flags=re.DOTALL
+          )
+
+          if "app.run(host=" not in app_code:
+              raise SystemExit("Could not replace the Colab server startup code.")
+
+          Path("2.css").write_text(css, encoding="utf-8")
+          Path("3.html").write_text(html, encoding="utf-8")
+          Path("app.py").write_text(app_code, encoding="utf-8")
+          print("Extracted app.py, 2.css and 3.html successfully.")
+          PY
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install flask google-genai yt-dlp youtube-transcript-api edge-tts
+
+      - name: Install Cloudflare Tunnel
+        run: |
+          curl -L --fail --silent --show-error \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -o cloudflared
+          chmod +x cloudflared
+          sudo mv cloudflared /usr/local/bin/cloudflared
+          cloudflared --version
+
+      - name: Start ShortFlow website
+        run: |
+          mkdir -p /tmp/shortflow-logs
+          nohup python -u app.py > /tmp/shortflow-logs/app.log 2>&1 &
+          echo $! > /tmp/shortflow-app.pid
+
+          for i in $(seq 1 60); do
+            if curl --silent --fail http://127.0.0.1:5000/ > /dev/null; then
+              echo "Flask website is responding."
+              break
+            fi
+            if ! kill -0 "$(cat /tmp/shortflow-app.pid)" 2>/dev/null; then
+              echo "Flask app stopped unexpectedly:"
+              cat /tmp/shortflow-logs/app.log
+              exit 1
+            fi
+            sleep 2
+          done
+
+          curl --fail http://127.0.0.1:5000/ > /dev/null
+
+      - name: Create public website link
+        run: |
+          nohup cloudflared tunnel --url http://127.0.0.1:5000 --no-autoupdate \
+            > /tmp/shortflow-logs/cloudflared.log 2>&1 &
+          echo $! > /tmp/shortflow-tunnel.pid
+
+          for i in $(seq 1 90); do
+            URL=$(grep -Eo 'https://[-a-zA-Z0-9.]+\.trycloudflare\.com' \
+              /tmp/shortflow-logs/cloudflared.log | head -n 1 || true)
+
+            if [ -n "$URL" ]; then
+              echo ""
+              echo "=================================================="
+              echo "SHORTFLOW WEBSITE IS LIVE:"
+              echo "$URL"
+              echo "=================================================="
+              echo "Keep this workflow running to keep the website online."
+              exit 0
+            fi
+
+            if ! kill -0 "$(cat /tmp/shortflow-tunnel.pid)" 2>/dev/null; then
+              echo "Cloudflare Tunnel stopped unexpectedly:"
+              cat /tmp/shortflow-logs/cloudflared.log
+              exit 1
+            fi
+            sleep 2
+          done
+
+          echo "Could not obtain a public URL. Tunnel log:"
+          cat /tmp/shortflow-logs/cloudflared.log
+          exit 1
+
+      - name: Keep website running
+        run: |
+          echo "Website will stay available while this GitHub Actions job is running."
+          while kill -0 "$(cat /tmp/shortflow-app.pid)" 2>/dev/null && \
+                kill -0 "$(cat /tmp/shortflow-tunnel.pid)" 2>/dev/null; do
+            sleep 30
+          done
+          echo "App or tunnel stopped. Check logs in the earlier steps."
+          cat /tmp/shortflow-logs/app.log || true
+          cat /tmp/shortflow-logs/cloudflared.log || true
+          exit 1
