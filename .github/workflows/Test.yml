@@ -1,0 +1,118 @@
+
+name: ShortFlow Flask Studio PRO
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  run-shortflow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-liberation fonts-noto-core
+          python -m pip install --upgrade pip
+          pip install flask google-genai gdown edge-tts diffusers transformers accelerate safetensors pillow huggingface_hub
+
+      - name: Install Cloudflared
+        run: |
+          wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo dpkg -i cloudflared-linux-amd64.deb
+          cloudflared --version
+
+      - name: Start ShortFlow Flask
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          # IMPORTANT:
+          # Your repository must contain app.py.
+          # If your application is still inside a notebook,
+          # convert it into a Flask Python script first.
+          python app.py > flask.log 2>&1 &
+          echo $! > flask.pid
+
+      - name: Wait For Flask
+        run: |
+          for i in {1..60}; do
+            if curl -fsS http://127.0.0.1:5000/ > /dev/null; then
+              echo "Flask server is ready!"
+              exit 0
+            fi
+            sleep 2
+          done
+
+          echo "Flask failed to start:"
+          cat flask.log
+          exit 1
+
+      - name: Start Cloudflare Tunnel
+        run: |
+          cloudflared tunnel --url http://127.0.0.1:5000 --no-autoupdate > cloudflare.log 2>&1 &
+          echo $! > cloudflare.pid
+
+      - name: Display Public URL
+        run: |
+          echo "Waiting for Cloudflare HTTPS URL..."
+
+          for i in {1..60}; do
+            URL=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' cloudflare.log | head -n 1 || true)
+
+            if [ -n "$URL" ]; then
+              echo ""
+              echo "=========================================="
+              echo "SHORTFLOW PUBLIC WEBSITE"
+              echo "=========================================="
+              echo "$URL"
+              echo "=========================================="
+
+              echo "## ShortFlow Public Website" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "### $URL" >> "$GITHUB_STEP_SUMMARY"
+
+              break
+            fi
+
+            sleep 2
+          done
+
+          if [ -z "${URL:-}" ]; then
+            echo "Cloudflare URL not found!"
+            cat cloudflare.log
+            exit 1
+          fi
+
+      - name: Keep Website Running
+        run: |
+          echo "ShortFlow is running."
+          echo "Workflow must remain active for the public link to work."
+
+          while kill -0 "$(cat flask.pid)" 2>/dev/null && \
+                kill -0 "$(cat cloudflare.pid)" 2>/dev/null; do
+            sleep 30
+          done
+
+          echo "Flask or Cloudflare tunnel stopped."
+          cat flask.log
+          cat cloudflare.log
+          exit 1
+
+      - name: Cleanup
+        if: always()
+        run: |
+          [ ! -f cloudflare.pid ] || kill "$(cat cloudflare.pid)" || true
+          [ ! -f flask.pid ] || kill "$(cat flask.pid)" || true
