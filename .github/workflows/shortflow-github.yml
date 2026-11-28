@@ -37,7 +37,7 @@ jobs:
           import re
           from pathlib import Path
 
-          notebook_path = Path("ShortFlow_Flask_Studio_v13_EdgeTTS-v3.ipynb")
+          notebook_path = Path("ShortFlow_Flask_Studio_v13.2_GDrive.ipynb")
           if not notebook_path.exists():
               raise SystemExit(
                   "Notebook not found. Upload ShortFlow_Flask_Studio_v13_EdgeTTS-v3.ipynb "
