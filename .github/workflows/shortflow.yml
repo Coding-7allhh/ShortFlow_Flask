@@ -1,0 +1,283 @@
+name: ShortFlow Super CI
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ["**/*.ipynb", ".github/workflows/shortflow.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shortflow-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Create build script
+        run: |
+          cat > ci_build.py <<'PYEOF'
+          import ast, io, json, os, re, sys, glob
+
+          def find_source():
+              wanted = os.environ.get("NOTEBOOK", "").strip()
+              files = [wanted] if wanted else sorted(glob.glob("**/*ShortFlow*.ipynb", recursive=True))
+              if not files or not os.path.isfile(files[0]):
+                  sys.exit("ERROR: ShortFlow .ipynb file repo mein nahi mili")
+              return files[0]
+
+          def read_code(path):
+              raw = io.open(path, encoding="utf-8-sig").read().replace("\r\n", "\n")
+              try:  # asli Jupyter notebook
+                  cells = json.loads(raw)["cells"]
+                  return "\n".join("".join(c["source"]) for c in cells if c["cell_type"] == "code")
+              except (ValueError, KeyError):  # text/markdown export
+                  m = re.search(r"^```\w*\n(.*)^```\s*$", raw, re.S | re.M)
+                  return m.group(1) if m else raw
+
+          def extract(code):
+              start = code.index("CSS_DATA")
+              tree = ast.parse(code[start:])
+              out = {}
+              for n in tree.body:
+                  if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in ("CSS_DATA", "HTML_DATA", "PY_DATA"):
+                      out[n.targets[0].id] = ast.literal_eval(n.value).strip()
+              if len(out) != 3:
+                  sys.exit("ERROR: CSS_DATA / HTML_DATA / PY_DATA teeno nahi mile")
+              return out
+
+          def must_sub(pattern, repl, text, label):
+              text, n = re.subn(pattern, lambda m: m.expand(repl), text, flags=re.S | re.M)
+              if not n:
+                  sys.exit("ERROR: patch fail: " + label)
+              print("patched:", label, n)
+              return text
+
+          SHIM = """import os, re, shutil, subprocess
+          os.chdir(os.path.dirname(os.path.abspath(__file__)))
+
+          def _ffmpeg_ok():
+              if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+                  return False
+              r = subprocess.run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True)
+              return bool(re.search(r"\\s(ass)\\s", r.stdout))
+
+          if not _ffmpeg_ok():
+              import static_ffmpeg
+              static_ffmpeg.add_paths(weak=False)
+              if not _ffmpeg_ok():
+                  raise SystemExit("FFmpeg with libass (ass filter) nahi mila")
+          FONTSDIR = ":fontsdir=/usr/share/fonts" if os.path.isdir("/usr/share/fonts") else ""
+          """
+
+          TAIL = """if __name__ == "__main__":
+              port = int(os.environ.get("PORT", "5000"))
+              print("ShortFlow Studio: http://127.0.0.1:%d" % port)
+              app.run(host="127.0.0.1", port=port)
+          """
+
+          def patch(py):
+              py = must_sub(r"^from google\.colab\.output import eval_js\n", "", py, "colab import")
+              py = must_sub(r"^def start_server\(\):.*\Z", TAIL.replace("\\", "\\\\"), py, "local server")
+              py = must_sub(r"ass=\{(\w+)\}:fontsdir=/usr/share/fonts",
+                            r"ass={\1.replace(chr(92), '/')}{FONTSDIR}", py, "font/path (Windows, macOS)")
+              py = must_sub(r'^DEFAULT_GEMINI_MODEL = .*?$',
+                            r'DEFAULT_GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")', py, "gemini model")
+              # drawbox mein "t" thickness hota hai, time nahi: progress bar ko overlay se banao
+              old = re.search(r'^[ \t]*f"drawbox=x=0:y=\{h-12\}.*?\n', py, re.M)
+              if old:
+                  new = ('        f"null[mg];color=c=0xfbbf24:s={w}x12:r=30[bar];"\n'
+                         '        f"[mg][bar]overlay=x=\'-w+w*min(t/{max(0.1, get_video_duration_sec(src_vid)):.2f},1)\':y=H-h:shortest=1,"\n')
+                  py = py[:old.start()] + new + py[old.end():]
+                  print("patched: progress bar")
+              return SHIM + py + "\n"
+
+          REQ = "flask\ngoogle-genai\ngdown>=5.2,<6\nedge-tts\npillow\nstatic-ffmpeg\n"
+          GPU = "torch\ndiffusers\ntransformers\naccelerate\nsafetensors\nhuggingface_hub\n"
+          BAT = """@echo off
+          cd /d "%~dp0"
+          if not exist .venv (python -m venv .venv || goto :err)
+          call .venv\\Scripts\\activate.bat
+          pip install -r requirements.txt || pip install --no-cache-dir -r requirements.txt || goto :err
+          set PYTHONUTF8=1
+          start "" http://127.0.0.1:5000
+          python app.py
+          :err
+          pause
+          """
+          SH = """#!/usr/bin/env bash
+          set -e
+          cd "$(dirname "$0")"
+          [ -d .venv ] || python3 -m venv .venv
+          . .venv/bin/activate
+          pip install -r requirements.txt || pip install --no-cache-dir -r requirements.txt
+          echo "Browser mein kholein: http://127.0.0.1:5000"
+          python app.py
+          """
+
+          def write(name, text, newline="\n"):
+              with io.open(os.path.join("dist", name), "w", encoding="utf-8", newline=newline) as f:
+                  f.write(text)
+
+          src = find_source()
+          print("source:", src)
+          d = extract(read_code(src))
+          app = patch(d["PY_DATA"])
+          compile(app, "app.py", "exec")
+          os.makedirs("dist", exist_ok=True)
+          write("app.py", app)
+          write("2.css", d["CSS_DATA"])
+          write("3.html", d["HTML_DATA"])
+          write("requirements.txt", REQ)
+          write("requirements-gpu.txt", GPU)
+          write("start_windows.bat", BAT, "\r\n")
+          write("start_linux_mac.sh", SH)
+          os.chmod("dist/start_linux_mac.sh", 0o755)
+          print("BUILD OK")
+          PYEOF
+          cat > ci_test.py <<'PYEOF'
+          import asyncio, io, json, os, shutil, subprocess, sys
+          sys.path.insert(0, os.path.abspath("dist"))
+          os.environ.pop("GEMINI_API_KEY", None)
+          import app as S
+          from PIL import Image
+
+          def ff(*a):
+              subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *a], check=True)
+
+          ff("-f", "lavfi", "-i", "testsrc=s=640x360:r=30:d=12", "-f", "lavfi", "-i", "sine=d=12",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", "uploads/t.mp4")
+          Image.new("RGB", (640, 480), (40, 90, 180)).save("uploads/t.png")
+          S.download_drive_video = lambda url, out: shutil.copy("uploads/t.mp4", out)
+          results = []
+
+          def check(name, fn):
+              try:
+                  fn()
+                  results.append((name, "PASS", ""))
+              except Exception as e:
+                  results.append((name, "FAIL", str(e)[:300]))
+
+          def job(jid, fn, *a):
+              fn(jid, *a)
+              j = S.JOBS[jid]
+              assert j["status"] == "done", j.get("error")
+              for v in j["result"].values():
+                  if isinstance(v, str) and v.startswith("/media/"):
+                      r = S.app.test_client().get(v)
+                      assert r.status_code == 200 and len(r.data) > 0, v
+
+          def pages():
+              c = S.app.test_client()
+              for u in ["/", "/srt", "/collab", "/translate", "/voiceover", "/motion", "/ai_studio", "/2.css"]:
+                  assert c.get(u).status_code == 200, u
+
+          U = "x" * 20
+          motion = json.dumps({"overlays": [{"start": 0.5, "end": 3, "text": "TEST", "anim": "slide"}],
+                               "zoom_pulses": [{"start": 1, "end": 2, "scale": 1.1}]})
+          scenes = json.dumps({"scenes": [{"caption": "HELLO", "duration": 2.5}]})
+          check("7 pages + CSS", pages)
+          check("1 Auto clips", lambda: job("t1", S.worker_clips, U, "", "en", 28, 1))
+          check("2 SRT", lambda: job("t2", S.worker_srt, U, "en"))
+          check("3 Split video", lambda: job("t3", S.worker_collab, "", "uploads/t.mp4", "", "uploads/t.mp4", "both", 4))
+          check("6 Motion (JSON)", lambda: job("t6", S.worker_motion, "", "uploads/t.mp4", "json", "", "", "cinematic", "9:16", motion))
+          check("7 AI video (uploaded image)", lambda: job("t7", S.worker_ai_studio, "json", "sdxl_lightning", "9:16", "", "", 1, ["uploads/t.png"], "none", "kenburns_glow", scenes))
+
+          # Edge-TTS online service hai: fail ho to sirf warning (3 koshish)
+          for attempt in range(3):
+              try:
+                  job("t5%d" % attempt, S.worker_voiceover, "", "uploads/t.mp4", "", "en", "English", "en-US-ChristopherNeural", "duck", "+0%|+0Hz", "This is a test.")
+                  results.append(("5 Voice-over", "PASS", ""))
+                  break
+              except Exception as e:
+                  if attempt == 2:
+                      results.append(("5 Voice-over", "WARN", str(e)[:300]))
+                  else:
+                      import time; time.sleep(10)
+
+          lines = ["| Test | Result | Detail |", "|---|---|---|"]
+          lines += ["| %s | %s | %s |" % (n, s, d.replace("\n", " ").replace("|", "/")) for n, s, d in results]
+          lines.append("\nTest nahi hue (API key / GPU chahiye): 4 Translator, Gemini mode, local image generation, asli Drive download.")
+          report = "\n".join(lines)
+          print(report)
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              with io.open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                  f.write("### %s\n%s\n" % (os.environ.get("RUNNER_OS", ""), report))
+          # test files package mein na jayein
+          sys.exit(1 if any(s == "FAIL" for _, s, _ in results) else 0)
+          PYEOF
+
+      - name: Build app from notebook
+        run: python ci_build.py
+
+      - name: Install FFmpeg (fail ho to Python fallback)
+        timeout-minutes: 10
+        continue-on-error: true
+        run: |
+          retry() { for i in 1 2 3; do "$@" && return 0; echo "Retry $i: $*"; sleep $((i*10)); done; return 1; }
+          case "$RUNNER_OS" in
+            Linux)   retry sudo apt-get update; retry sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-noto-core ;;
+            macOS)   retry brew install ffmpeg-full && echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH" || retry brew install ffmpeg ;;
+            Windows) retry choco install ffmpeg -y --no-progress ;;
+          esac
+
+      - name: Install Python packages (3 methods)
+        run: |
+          python -m pip install --upgrade pip || true
+          for i in 1 2 3; do
+            pip install -r dist/requirements.txt && exit 0
+            echo "Method 1 fail, retry $i"; sleep $((i*10))
+          done
+          echo "Method 2: no cache"
+          pip install --no-cache-dir -r dist/requirements.txt && exit 0
+          echo "Method 3: one by one"
+          while read -r pkg; do pip install --no-cache-dir "$pkg" || exit 1; done < dist/requirements.txt
+
+      - name: Smoke test (auto retry, phir static FFmpeg)
+        run: |
+          rm -rf testrun
+          run_test() { rm -rf testrun && mkdir testrun && cp -r dist testrun/dist && (cd testrun && python ../ci_test.py); }
+          run_test && exit 0
+          echo "::warning::Pehli koshish fail. Static FFmpeg se dobara."
+          STATIC=$(python -c "from static_ffmpeg import run; import os; print(os.path.dirname(run.get_or_fetch_platform_executables_else_raise()[0]))")
+          if [ "$RUNNER_OS" = "Windows" ]; then STATIC=$(cygpath -u "$STATIC"); fi
+          export PATH="$STATIC:$PATH"
+          run_test
+
+      - name: Upload ready app
+        id: upload
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ShortFlow-${{ runner.os }}
+          path: dist/
+          if-no-files-found: error
+
+      - name: Upload retry
+        if: steps.upload.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ShortFlow-${{ runner.os }}-retry
+          path: dist/
+          if-no-files-found: error
