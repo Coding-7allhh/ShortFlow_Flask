@@ -1,0 +1,333 @@
+name: ShortFlow Flask Studio (Cloudflare URL)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shortflow-studio-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  run-shortflow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      PYTHONUNBUFFERED: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node (LocalTunnel fallback)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install FFmpeg and fonts (retry on temporary apt errors)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-liberation fonts-noto-core; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "FFmpeg installation failed after 3 attempts."
+              exit 1
+            fi
+            echo "apt attempt $attempt failed; retrying..."
+            sleep 5
+          done
+          ffmpeg -version | head -n 2
+          ffprobe -version | head -n 1
+
+      - name: Install Python dependencies (retry with clean PyPI request)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          if ! python -m pip install --retries 5 --timeout 60 --prefer-binary flask google-genai gdown edge-tts pillow faster-whisper; then
+            echo "Primary package install failed; retrying from the public PyPI index..."
+            python -m pip install --no-cache-dir --retries 5 --timeout 60 --index-url https://pypi.org/simple flask google-genai gdown edge-tts pillow faster-whisper
+          fi
+          python - <<'PY'
+          import flask, PIL, gdown, edge_tts
+          from google import genai
+          from faster_whisper import WhisperModel
+          print("Python dependencies imported successfully, including faster-whisper.")
+          PY
+
+      - name: Prepare the notebook for standard GitHub Actions hosting
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import ast
+          import json
+          import pathlib
+          import re
+          import textwrap
+
+          notebook_path = pathlib.Path("ShortFlow_Flask_Studio_v14_PRO.ipynb")
+          if not notebook_path.is_file():
+              raise SystemExit(
+                  f"Missing {notebook_path.name}. Upload the notebook to the repository root."
+              )
+
+          notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
+          code_cells = [c for c in notebook.get("cells", []) if c.get("cell_type") == "code"]
+          source = next(
+              ("".join(c.get("source", [])) for c in code_cells
+               if "PY_DATA" in "".join(c.get("source", []))),
+              None,
+          )
+          if source is None:
+              raise SystemExit("Could not find the notebook cell containing PY_DATA.")
+
+          # Remove Jupyter/Colab shell-magics before parsing the Python assignments.
+          source = "\n".join(
+              line for line in source.splitlines()
+              if not line.lstrip().startswith(("!", "%"))
+          )
+          tree = ast.parse(source)
+          extracted = {}
+          wanted = {"CSS_DATA", "HTML_DATA", "PY_DATA"}
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name) and target.id in wanted:
+                          extracted[target.id] = ast.literal_eval(node.value)
+
+          missing = wanted - extracted.keys()
+          if missing:
+              raise SystemExit("Notebook is missing required embedded data: " + ", ".join(sorted(missing)))
+
+          py_data = extracted["PY_DATA"]
+          py_data = py_data.replace(
+              "from google.colab.output import eval_js",
+              "# Colab-only proxy import removed for GitHub Actions."
+          )
+
+          # Replace the Colab proxy startup with a normal Flask server and a
+          # port fallback, keeping the rest of the original app unchanged.
+          marker = "def start_server():"
+          marker_at = py_data.rfind(marker)
+          if marker_at < 0:
+              raise SystemExit("Could not find the expected Flask startup block in PY_DATA.")
+
+          py_data = py_data[:marker_at] + textwrap.dedent("""\
+              if __name__ == "__main__":
+                  import socket
+                  requested_port = int(os.environ.get("PORT", "5000"))
+                  selected_port = None
+                  for candidate in dict.fromkeys((requested_port, 7860, 8080, 5001)):
+                      probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                      try:
+                          probe.bind(("0.0.0.0", candidate))
+                          selected_port = candidate
+                          break
+                      except OSError:
+                          continue
+                      finally:
+                          probe.close()
+                  if selected_port is None:
+                      raise RuntimeError("No available port found (tried 5000, 7860, 8080, 5001).")
+                  pathlib_port_file = ".shortflow_port"
+                  with open(pathlib_port_file, "w", encoding="utf-8") as port_file:
+                      port_file.write(str(selected_port))
+                  print(f"ShortFlow Flask server starting on port {selected_port}", flush=True)
+                  app.run(host="0.0.0.0", port=selected_port, threaded=True,
+                          debug=False, use_reloader=False)
+          """)
+
+          # The replacement uses os already imported by the original app.
+          compile(py_data, "server.py", "exec")
+          pathlib.Path("2.css").write_text(extracted["CSS_DATA"].strip(), encoding="utf-8")
+          pathlib.Path("3.html").write_text(extracted["HTML_DATA"].strip(), encoding="utf-8")
+          pathlib.Path("server.py").write_text(py_data.strip() + "\n", encoding="utf-8")
+          print("Extracted original CSS/HTML and prepared Flask server.py successfully.")
+          PY
+
+      - name: Download Cloudflare Tunnel (primary public URL provider)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if curl -fL --retry 5 --retry-all-errors --connect-timeout 20 \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -o cloudflared; then
+            sudo install -m 0755 cloudflared /usr/local/bin/cloudflared
+            cloudflared --version
+          else
+            echo "Cloudflare binary download failed; LocalTunnel will be used as fallback."
+          fi
+
+      - name: Start ShortFlow and publish the direct URL
+        id: shortflow
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python -u server.py > app.log 2>&1 &
+          APP_PID=$!
+          echo "$APP_PID" > app.pid
+
+          echo "Waiting for Flask to start..."
+          for attempt in $(seq 1 60); do
+            if [ -s .shortflow_port ]; then
+              break
+            fi
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              echo "Flask stopped during startup. Application log:"
+              cat app.log || true
+              exit 1
+            fi
+            sleep 2
+          done
+
+          if [ ! -s .shortflow_port ]; then
+            echo "Flask did not select a port in time. Application log:"
+            cat app.log || true
+            exit 1
+          fi
+          PORT="$(cat .shortflow_port)"
+          echo "Selected Flask port: $PORT"
+
+          APP_READY=0
+          for attempt in $(seq 1 45); do
+            if curl --silent --show-error --fail "http://127.0.0.1:${PORT}/" >/dev/null; then
+              APP_READY=1
+              break
+            fi
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              echo "Flask stopped before passing the HTTP health check."
+              cat app.log || true
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$APP_READY" -ne 1 ]; then
+            echo "Flask did not pass its HTTP health check."
+            cat app.log || true
+            exit 1
+          fi
+          echo "Flask health check passed."
+          echo "::warning::GitHub-hosted runners do not provide a T4/CUDA GPU. The Local GPU image-generation feature on Page 7 is not available in this runner; use a GPU-enabled Colab/runtime for that feature."
+
+          TUNNEL_PID=""
+          TUNNEL_KIND=""
+          URL=""
+
+          try_cloudflare() {
+            if ! command -v cloudflared >/dev/null 2>&1; then return 1; fi
+            rm -f cloudflared.log
+            cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" \
+              --loglevel info > cloudflared.log 2>&1 &
+            TUNNEL_PID=$!
+            for attempt in $(seq 1 45); do
+              URL="$(grep -Eo 'https://[A-Za-z0-9.-]+\.trycloudflare\.com' cloudflared.log 2>/dev/null | head -n 1 || true)"
+              if [ -n "$URL" ]; then
+                TUNNEL_KIND="Cloudflare Quick Tunnel"
+                return 0
+              fi
+              if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then break; fi
+              sleep 2
+            done
+            kill "$TUNNEL_PID" 2>/dev/null || true
+            wait "$TUNNEL_PID" 2>/dev/null || true
+            TUNNEL_PID=""
+            URL=""
+            return 1
+          }
+
+          try_localtunnel() {
+            if ! command -v lt >/dev/null 2>&1; then
+              npm install --global localtunnel
+            fi
+            rm -f localtunnel.log
+            lt --port "$PORT" --local-host 127.0.0.1 > localtunnel.log 2>&1 &
+            TUNNEL_PID=$!
+            for attempt in $(seq 1 45); do
+              URL="$(grep -Eo 'https://[A-Za-z0-9.-]+\.loca\.lt' localtunnel.log 2>/dev/null | head -n 1 || true)"
+              if [ -n "$URL" ]; then
+                TUNNEL_KIND="LocalTunnel fallback"
+                return 0
+              fi
+              if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then break; fi
+              sleep 2
+            done
+            kill "$TUNNEL_PID" 2>/dev/null || true
+            wait "$TUNNEL_PID" 2>/dev/null || true
+            TUNNEL_PID=""
+            URL=""
+            return 1
+          }
+
+          publish_url() {
+            echo ""
+            echo "============================================================"
+            echo "SHORTFLOW IS ONLINE — ${TUNNEL_KIND}"
+            echo "PUBLIC WEBSITE: ${URL}"
+            echo "============================================================"
+            echo "url=${URL}" >> "$GITHUB_OUTPUT"
+            echo "### ShortFlow Flask Studio is online" >> "$GITHUB_STEP_SUMMARY"
+            echo "**Public URL:** [${URL}](${URL})" >> "$GITHUB_STEP_SUMMARY"
+            echo "**Tunnel:** ${TUNNEL_KIND}" >> "$GITHUB_STEP_SUMMARY"
+            echo "**Flask port:** ${PORT}" >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice title=ShortFlow Public Website::${URL}"
+          }
+
+          if ! try_cloudflare; then
+            echo "Cloudflare tunnel did not start; switching to LocalTunnel..."
+            if ! try_localtunnel; then
+              echo "Both public tunnel methods failed. Logs follow:"
+              cat cloudflared.log 2>/dev/null || true
+              cat localtunnel.log 2>/dev/null || true
+              exit 1
+            fi
+          fi
+          publish_url
+
+          echo "The site will stay online while this workflow job runs."
+          echo "Cancel this workflow run to stop the site and close the tunnel."
+          DEADLINE=$((SECONDS + 19800)) # 5.5 hours; the job timeout is 6 hours.
+          while [ "$SECONDS" -lt "$DEADLINE" ]; do
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              echo "Flask process stopped unexpectedly. Application log:"
+              cat app.log || true
+              exit 1
+            fi
+            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              echo "Tunnel process stopped; trying to restore public access..."
+              if ! try_cloudflare && ! try_localtunnel; then
+                echo "Tunnel recovery failed. Check tunnel logs."
+                cat cloudflared.log 2>/dev/null || true
+                cat localtunnel.log 2>/dev/null || true
+                exit 1
+              fi
+              publish_url
+            fi
+            sleep 15
+          done
+          echo "Maximum session duration reached; workflow is ending."
+
+      - name: Save diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shortflow-diagnostic-logs
+          path: |
+            app.log
+            cloudflared.log
+            localtunnel.log
+          if-no-files-found: ignore
+          retention-days: 3
